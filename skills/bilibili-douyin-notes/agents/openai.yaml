@@ -1,0 +1,6 @@
+interface:
+  display_name: "抖音精学"
+  short_description: "按作者或主题搜索抖音视频，核对来源后精学入库，支持本地检索与学习应用验证"
+  default_prompt: "使用 $bilibili-douyin-notes 按我指定的作者或主题寻找抖音视频，核对来源；选定视频后精确学习并保存到配置的本地学习库，保留时间、疑点和验证状态。"
+policy:
+  allow_implicit_invocation: true

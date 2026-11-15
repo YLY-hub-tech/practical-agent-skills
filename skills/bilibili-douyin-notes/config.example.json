@@ -1,0 +1,18 @@
+{
+  "note_template": "v4",
+  "SESSDATA": "",
+  "asr_model": "large-v3",
+  "asr_device": "cpu",
+  "asr_cpu_threads": "",
+  "asr_strict_model": true,
+  "youtube_proxy": "",
+  "xhs_cookie": "",
+  "oss": {
+    "endpoint": "",
+    "bucket": "",
+    "access_key_id": "",
+    "access_key_secret": "",
+    "prefix": "notes/",
+    "public_base_url": ""
+  }
+}
