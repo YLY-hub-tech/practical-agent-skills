@@ -42,7 +42,7 @@ test('preview, repeated pages and fresh children count once and never collapse i
 });
 test('history and the live run have separate counts; old-only parent remains linked',async t=>{
   const dir=folder(t),baseline={video_id:id,comments:[{cid:pid,parent_cid:null,reply_count:1,text:'old'}]};
-  const queue=[response([]),response([row(sub,{reply_id:pid})],{total:1})];
+  const queue=[response([]),response([row(sub,{reply_id:pid})],{total:1}),response([])];
   const s=await collect({dir,id,baseline},async()=>queue.shift());
   assert.deepEqual([s.unique,s.baseline,s.merged,s.new_top,s.new_replies],[1,1,2,0,1]);
   assert.equal(read(dir,'new_comments')[0].parent_cid,pid);
@@ -113,4 +113,38 @@ test('a duplicate-heavy prefix is sampled separately, including the first page a
   assert.equal(s.ended,1);assert.equal(s.new_replies,1);
   const replay=await collect({id,dir,size:45,resume:true},async()=>assert.fail('must reuse immutable pages'));
   assert.equal(replay.unique,s.unique);
+});
+
+test('a live reply locates its historical parent without inflating the net count',async t=>{
+  const dir=folder(t),baseline={video_id:id,comments:[{cid:pid,parent_cid:null,reply_count:1},{cid:sub,parent_cid:pid}]};
+  const queue=[response([]),response([row(sub,{reply_id:pid})],{total:1})];
+  const s=await collect({dir,id,baseline},async url=>{
+    if(queue.length)return queue.shift();
+    assert.equal(new URL(url).searchParams.get('insert_ids'),pid);
+    return response([row(pid,{reply_comment_total:1})]);
+  });
+  assert.deepEqual([s.top,s.replies,s.new_top,s.new_replies,s.matched_lookups],[1,1,0,0,1]);
+});
+test('only verified links yield new rows; unresolved IDs are never counted or guessed',async t=>{
+  const dir=folder(t),to='3000000000000000080',miss='3000000000000000081';
+  const queue=[response([row(pid,{reply_comment_total:4})],{total:5}),response([
+    row(sub,{reply_id:pid,reply_to_reply_id:to}),row('3000000000000000010',{reply_id:pid,reply_to_reply_id:to}),
+    row('3000000000000000011',{reply_id:pid,reply_to_reply_id:miss})],{total:4})];
+  const calls=[];
+  const s=await collect({dir,id},async url=>{
+    if(queue.length)return queue.shift();
+    const target=new URL(url).searchParams.get('insert_ids');
+    calls.push(target);
+    return response([row(pid,{reply_comment_total:4,reply_comment:target===to?[row(to,{reply_id:pid})]:[]})],{total:5});
+  });
+  assert.deepEqual(calls,[to,miss]);assert.equal(s.replies,4);
+  assert.equal(s.matched_lookups,1);assert.equal(s.lookups,2);
+  assert.equal(read(dir,'archive').comments.some(c=>c.cid===miss),false);
+  const again=await collect({id,dir,resume:true},async()=>assert.fail('must read journal'));
+  assert.equal(again.unique,s.unique);
+});
+test('foreign parent cannot satisfy a linked reply lookup',()=>{
+  const target='3000000000000000077';
+  const p=response([row(sub,{reply_comment:[row(target,{reply_id:sub})]})]);
+  assert.throws(()=>decode(id,{...req,target,targetParent:pid},p),/wrong-target-parent/);
 });

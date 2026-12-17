@@ -31,7 +31,9 @@ function clean(c, id, parent) {
   const text = typeof c.text==='string' ? c.text : '';
   const media = c.image_list?.length ? (text.trim()?'image_with_text':'image_only') : c.sticker?'sticker':'';
   const unix = integer(c.create_time);
+  const to=c.reply_to_reply_id;
   return {cid:c.cid, parent_cid:parent, text, media, likes:integer(c.digg_count), unix,
+    ...(parent ? {reply_to_cid:isID(to) && to!==parent && to!==c.cid ? to : null} : {}),
     ...(!parent ? {reply_count:integer(c.reply_comment_total)} : {})};
 }
 function decode(id, req, response) {
@@ -51,6 +53,9 @@ function decode(id, req, response) {
     if (!req.parent && Array.isArray(c.reply_comment)) {
       for (const sub of c.reply_comment) rows.push(clean(sub,id,c.cid));
     }
+  }
+  if (req.target) {
+    for (const r of rows) if (r.cid===req.target) check(r.parent_cid===req.targetParent,'wrong-target-parent');
   }
   return {video_id:id,...req,received:now(),total:integer(obj.total),count:obj.comments?.length||0,
     more,next,rows};
@@ -73,6 +78,7 @@ class Run {
     this.id=id;this.old=baselineMap(id,baseline);this.size=size;
     this.items=new Map();this.index=new Map();
     this.jobs=new Set();this.traces=new Map();this.totals=[];this.pages=0;this.observed=0;
+    this.references=new Map();this.legacy=new Set();this.lookups=[];
     for (const r of this.old.values()) this.note(r);
   }
   note(r) {
@@ -86,7 +92,7 @@ class Run {
     this.index.get(k).add(r.cid);
   }
   merge(p) {
-    const k=p.parent, key=(k||'top')+'/'+p.phase;
+    const k=p.parent, key=(k||'top')+'/'+p.phase+(p.target?'/'+p.target:'');
     const t=this.traces.get(key) || {pages:0,seen:new Set(),more:1,next:0,duplicates:0,flat:0};
     check(p.video_id===this.id && t.more===1 && (p.more===1||p.more===0),'journal');
     if (k) check((this.items.get(k)||this.old.get(k))?.parent_cid===null,'orphan-thread');
@@ -98,10 +104,16 @@ class Run {
       const existing=incoming.get(c)||this.items.get(c)||this.old.get(c);
       check(!existing||existing.parent_cid===pid,'parent-conflict');
       if (pid) check((incoming.get(pid)||this.items.get(pid)||this.old.get(pid))?.parent_cid===null,'orphan');
+      if (c===p.target) check(pid===p.targetParent,'wrong-target-parent');
+      if (k && isID(r.reply_to_cid)) {
+        const to=r.reply_to_cid;
+        check(!this.references.has(to)||this.references.get(to)===k,'reference-conflict');
+      }
       if (pid===k) direct++;
       incoming.set(c,r);
     }
     check(direct===p.count,'row-count');
+    if (p.target) this.lookups.push({target:p.target,parent_cid:p.targetParent,matched:incoming.has(p.target)});
     const before=t.seen.size;
     for (const r of p.rows) {
       this.observed++;
@@ -112,6 +124,8 @@ class Run {
       }
       const old=this.items.get(c);
       if (!old || !old.text && r.text) this.items.set(c,r);
+      if (k && p.phase==='list' && !Object.hasOwn(r,'reply_to_cid')) this.legacy.add(k);
+      if (k && isID(r.reply_to_cid)) this.references.set(r.reply_to_cid,k);
       this.note(r);
     }
     t.pages++; t.flat=t.seen.size===before ? t.flat+1 : 0;
@@ -153,6 +167,34 @@ class Run {
       }
     }
   }
+  async locate(pull) {
+    // Old journals lack reply references. Refresh only threads with a positive gap.
+    for (const parent of this.legacy) {
+      const t=this.traces.get(parent+'/list');
+      if (!t || !(t.total>this.index.get(parent)?.size)) continue;
+      let from=0;
+      while (true) {
+        const p=await pull({parent,phase:'references',from,size:50});
+        if (!p.more) break;
+        check(this.traces.get(parent+'/references').flat<4,'no-progress');
+        from=p.next;
+      }
+    }
+    // A single pass over explicit links. Never infer IDs from the numeric gaps.
+    const targets=new Map();
+    for (const r of this.items.values()) {
+      const pid=r.parent_cid;
+      if (pid && !this.items.has(pid) && this.old.get(pid)?.parent_cid===null) targets.set(pid,null);
+    }
+    for (const [target,parent] of this.references) {
+      if (!this.items.has(target) && !this.old.has(target)) targets.set(target,parent);
+    }
+    for (const [target,targetParent] of targets) {
+      if (!this.items.has(target))
+        await pull({parent:null,phase:'locate',target,targetParent,from:0,size:20});
+    }
+    for (const pid of this.jobs) if (!this.traces.has(pid+'/list')) await this.chain(pid,pull);
+  }
   summary(state, reason) {
     const current=[...this.items.values()];
     const fresh=current.filter(x=>!this.old.has(x.cid)), top=current.filter(x=>!x.parent_cid).length;
@@ -171,6 +213,7 @@ class Run {
       baseline:this.old.size,new_top:fresh.filter(x=>!x.parent_cid).length,new_replies:fresh.filter(x=>x.parent_cid).length,
       merged:union,current_difference:total===null?null:total-current.length,
       merged_difference:total===null?null:total-union,threads_with_difference:gaps.length,
+      lookups:this.lookups.length,matched_lookups:this.lookups.filter(x=>x.matched).length,
       platform_complete:null,updated:now(),thread_rows:threads};
   }
 }
@@ -189,6 +232,7 @@ function exportRun(dir, run, state, reason) {
       ['comments_replies',current.filter(c=>c.parent_cid)],['new_comments',added],['reply_audit',thread_rows]]) {
     write(path.join(dir,file+'.json'),rows);
   }
+  write(path.join(dir,'lookup_audit.json'),run.lookups);
   write(path.join(dir,'archive.json'),{video_id:run.id,comments:[...merged.values()]});
   const markdown=['# '+run.id,'','本批次 '+status.unique+' 条记录，按评论 ID 去重。没有核实全量。',''];
   const children=new Map();
@@ -236,8 +280,9 @@ async function collect({id,dir,baseline=null,size=50,resume=false,local=false},r
         (!page.more||integer(page.next)===page.next&&page.next>req.from&&page.next-req.from<=req.size),'journal-mismatch');
     } else {
       check(!fs.existsSync(path.join(dir,'STOP')),'user-stop');
-      const url=requestURL(id,req.parent,req.from,req.size);
-      page=decode(id,req,await request(url));
+      const url=new URL(requestURL(id,req.parent,req.from,req.size));
+      if (req.target) url.searchParams.set('insert_ids',req.target);
+      page=decode(id,req,await request(url.href));
       page.seq=seq;
     }
     run.merge(page);
@@ -253,6 +298,7 @@ async function collect({id,dir,baseline=null,size=50,resume=false,local=false},r
     for (const pid of parents) await run.chain(pid,pull);
     await run.recheckTop(pull);
     for (const pid of run.jobs) if (!run.traces.has(pid+'/list')) await run.chain(pid,pull);
+    await run.locate(pull);
     check(run.pages>=previous.length,'unused-journal');
     const result=exportRun(dir,run,'ended',null);
     progress('ended');return result;
