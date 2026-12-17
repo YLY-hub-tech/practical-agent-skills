@@ -5,6 +5,7 @@
 | 范围 | 来源与许可 | 本仓库处理 |
 | --- | --- | --- |
 | 视频技能主体、脚本、模板和测试 | [lucky-Luor/bilibili-douyin-notes](https://github.com/lucky-Luor/bilibili-douyin-notes/tree/59fadaae2eea040bfeb578c541e27782115cb1fb)，MIT | 保留[原始LICENSE](skills/bilibili-douyin-notes/LICENSE)；明确是本地适配版，未沿用上游CI徽章或发布身份 |
+| 视频技能的评论读取、导出和流程 | [douyin-comments-local](https://github.com/dxl13735922117-eng/douyin-comments-local/tree/1fabdd21a2409bfa36172bd39df4e6aa2a1a5502)，MIT | 保留[原许可](skills/bilibili-douyin-notes/references/douyin-comments-LICENSE.txt)，调整父楼识别与未展开统计 |
 | 机械技能的执行范围及表达规则参考 | [lennney/stop-that-shit](https://github.com/lennney/stop-that-shit)、[Kiterlin/anti-defensive-writing](https://github.com/Kiterlin/anti-defensive-writing)、[hyfdev/skills](https://github.com/hyfdev/skills)，均为MIT | 原通知在[机械技能来源说明](skills/machining-process-engineering/references/source-notices.md)；另保留 LICENSES 内副本 |
 | 上下文效率原则参考 | [Agent-Skills-for-Context-Engineering](https://github.com/muratcankoylan/Agent-Skills-for-Context-Engineering)，MIT | 保留[许可](LICENSES/context-engineering.txt)；不附带其脚本 |
 | 执行范围控制的附加参考 | [athola/claude-night-market](https://github.com/athola/claude-night-market)，MIT | 保留[许可](LICENSES/athola.txt)；仅参考原则，未附带插件实现 |
