@@ -72,6 +72,29 @@ class CommentsTest(unittest.TestCase):
         self.assertEqual((a['image_only_count'],a['total_count'],a['unreadable_id_count']),(1,1,1))
         self.assertEqual(a['scope_status'],'partial')
 
+    def test_media_updates(self):
+        a=dict(cid='3',media='image_placeholder',text='placeholder')
+        self.capture([a,dict(a,cid='4'),self.row])
+        self.capture([dict(a,media='image_only',text='picture')])
+        self.capture([a])
+        s=self.export(count='6')
+        self.assertEqual((s['total_count'],s['text_count'],s['image_only_count'],s['image_placeholder_count']),(4,2,1,1))
+        self.assertEqual((s['scope_status'],s['text_difference'],s['observed_id_count']),('partial',4,4))
+
+    def test_numbered_controls(self):
+        self.capture([self.row],unexpanded=[dict(parent_cid='1',text='展开 2 条回复')])
+        self.capture([self.row],unexpanded=[dict(parent_cid='1',text='展开1条回复')])
+        self.capture([dict(self.row,replies=[dict(cid='3',text='new')])])
+        s=self.export()
+        self.assertEqual((s['numbered_groups'],s['matched_groups'],s['scope_status']),(1,0,'partial'))
+        g=json.loads((self.run_dir/'reply_audit.json').read_text('utf8'))[0]
+        self.assertEqual((g['expected'],g['observed'],g['difference'],g['pending']),(3,2,1,False))
+
+    def test_more_unknown(self):
+        self.capture([self.row],unexpanded=[dict(parent_cid='1',text='展开更多')])
+        self.assertEqual(self.export()['numbered_groups'],0)
+        self.assertIsNone(json.loads((self.run_dir/'reply_audit.json').read_text('utf8'))[0]['difference'])
+
     def test_large_overlap(self):
         rows=[dict(cid=str(i),text='sample',replies=[dict(cid=f'{i}.{j}',text='reply') for j in range(2 if i<509 else 1)]) for i in range(552)]
         for n in range(0,552,20): self.capture(rows[n:n+25])

@@ -1,7 +1,24 @@
 // Synthetic fixtures only. Run with node --test tests/test_douyin_live.cjs.
 const test=require('node:test'), assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
-const {Journal,run}=require('../scripts/douyin_live.cjs');
+const {Journal,run,reviewImages}=require('../scripts/douyin_live.cjs');
+test('check lazy reply images once without adding duplicates, respect gates',async t=>{
+  const frame=()=>{
+    const s=sample(0,false);
+    s.rows[0].replies=[{cid:'101',media:shown?'image_only':'image_placeholder',text:'picture'}];
+    return s;
+  };
+  let shown=false;
+  const j=new Journal(dir(t),'123');
+  j.save(frame());
+  const page={locator:q=>({scrollIntoViewIfNeeded:async()=>{assert.match(q,/tooltip_101/);shown=true}})};
+  assert.equal((await reviewImages(page,j,frame,()=>true)).gate,'stopped');
+  assert.equal((await reviewImages(page,j,async()=>({gate:'captcha'}),()=>false)).gate,'captcha');
+  const result=await reviewImages(page,j,async p=>{assert.equal(p,'1');return frame()},()=>false);
+  assert.deepEqual(result,{attempted:1,confirmed:1,gate:null});
+  assert.equal(j.items.size,3);
+  assert.equal(j.media.get('101'),'image_only');
+});
 function dir(t) {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'douyin-local-fixture-'));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
@@ -61,4 +78,22 @@ test('list bottom and replies are different stopping conditions',async t=>{
   assert.equal(progress.unique,5);
   assert.equal(progress.pending,0);
   assert.equal(clicks,1);
+});
+
+test('late images upgrade the same IDs, survive replay and do not regress',t=>{
+  const p=dir(t),j=new Journal(p,'123');
+  function frame(media,open) {
+    const s=sample(1,open);
+    s.rows[0].media=media;
+    s.rows[0].replies[0].media=media;
+    return s;
+  }
+  j.save(frame('image_placeholder',true));
+  j.save(frame('image_only',true));
+  j.save(frame('image_placeholder',false));
+  const k=new Journal(p,'123');
+  assert.equal(k.items.size,3);
+  assert.equal(k.media.get('1'),'image_only');
+  assert.equal(k.media.get('r0'),'image_only');
+  assert.equal(k.pending.size,0);
 });

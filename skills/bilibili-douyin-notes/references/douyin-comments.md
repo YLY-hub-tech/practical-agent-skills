@@ -29,6 +29,14 @@ node scripts/douyin_live.cjs <纯数字视频ID> "<本次新目录>" 900
 
 每批至少包含 schema 为 dyc-dom-v1、video_id 字符串与 comments 数组。每条为 cid、author、text、likes_text、time_text 字符串，一级记录另含 replies 数组，ID 缺失时留空。unexpanded 数组列出当前页面仍可见的展开按钮（parent_cid、text），has_more 表示同屏尚有记录未读取。未检查的字段不要设为零或空数组。
 
+## 分开核对文字、图片与楼层
+
+- 结束时若仍有图片占位，将未确认的记录滚入视口各复查一次。最多尝试 12 条，18 秒后不再启动新检查。progress.json 中的 image_review 记录尝试数及确认数。遇到登录或验证时停止。
+
+- 主列表优先读取上一批末尾附近和新增的记录。找不到锚点时回读全页，每 25 次操作和阶段结束时复核。查看 list-checkpoint.json 的 visible_bottom 和 terminal 判断是否见到明确的末尾提示。
+- total_count 是导出记录数。text_count 包括带文字或表情的记录，image_only_count 仅表示有显示尺寸的图片，image_placeholder_count 表示未显示图像的占位。三项之和等于 total_count。图片内容未经识别。另列未能导出的数字 ID。observed_id_count 不含内容指纹。
+- reply_audit.json 对每个带数字的展开入口保留首次提示数、当时已记录数及最终记录数，另列仍待展开的父楼。difference 为提示数加当时已记录数再减最终记录数，负值表示实得更多。无数字时保留空值。各楼差值、页面计数差和未展开入口数不能相加。不同采集轮次单独核对。
+
 ## 导出和验收
 
 从技能根目录执行，替换路径、编号、原因和数字。页面计数无法确认时省略 --page-count。可通过 run_local.py 调用 douyin_comments.py，或直接用 Python 标准库运行。
@@ -37,7 +45,7 @@ node scripts/douyin_live.cjs <纯数字视频ID> "<本次新目录>" 900
 python -X utf8 scripts/douyin_comments.py "<本次目录>" --video-id 123 --scope limit --stop-reason "达到指定样本上限" --page-count 250
 ```
 
-检查退出码与本次 capture_summary.json。失败时不可沿用旧报告。交付 comments_top.json、comments_replies.json、评论全文.md 和摘要。回查至少一组多回复楼层与跨批重叠项（如有）。分别报告去重后的一级、回复与总条数，页面显示数、显示数减实读数、未解决入口与停止原因。缩写计数仅供估算。未展开入口数不等于缺失回复数。ID 缺失时按父楼、作者、正文和时间生成指纹，可能误合并或重复。平台全量始终未验证。
+检查退出码与本次 capture_summary.json。失败时不可沿用旧报告。交付 comments_top.json、comments_replies.json、评论全文.md 和摘要。回查至少一组多回复楼层与跨批重叠项（如有）。分别报告去重后的一级、回复与总条数，页面显示数、显示数减导出记录数、显示数减文字记录数、未解决入口与停止原因。缩写计数仅供估算。未展开入口数不等于缺失回复数。ID 缺失时按父楼、作者、正文和时间生成指纹，可能误合并或重复。平台全量始终未验证。
 
 ## 用户要求分析时
 
