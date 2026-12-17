@@ -48,7 +48,8 @@ def normalize(raw, video_id, parent_cid):
     return {'cid':original, 'id_source':source, 'parent_cid':parent_cid,
             'author':author, 'text':text, 'likes_text':likes,
             'likes_approx':displayed_count(likes), 'time_text':time_text,
-            'source':'browser-ui'}
+            'source':'browser-ui',
+            **({'media':raw['media']} if raw.get('media') in ('image_only','image_with_text') else {})}
 
 
 def safe_md(value):
@@ -68,6 +69,7 @@ def merge_batches(input_dir, video_id):
         raise ValueError('No raw/dom_*.json found. Page reading has not succeeded.')
     records, roles, batches = {}, {}, []
     pending, anonymous, unknown, unfinished = {}, 0, False, False
+    skipped = set()
     for file in files:
         batch = json.loads(file.read_text(encoding='utf-8-sig'))
         if not isinstance(batch,dict) or batch.get('schema') != 'dyc-dom-v1':
@@ -77,6 +79,7 @@ def merge_batches(input_dir, video_id):
         if not isinstance(batch.get('comments'),list):
             raise ValueError(f'{file.name}: comments must be an array.')
         batches.append(file.name)
+        skipped.update(str(v) for v in batch.get('skipped',[]) if str(v).isdigit())
         if not isinstance(batch.get('has_more'), bool):
             unknown = True
         if batch.get('has_more') is True:
@@ -129,7 +132,8 @@ def merge_batches(input_dir, video_id):
     if not top:
         raise ValueError('No readable comments. Do not report this as a video with zero comments.')
     top.sort(key=lambda c:(c['likes_approx'] is None,-(c['likes_approx'] or 0)))
-    audit = {'unexpanded_parent_ids': sorted(pending),
+    audit = {'unreadable_id_count':len(skipped - set(records)),
+             'unexpanded_parent_ids': sorted(pending),
              'unexpanded_controls': sum(pending.values()),
              'unattributed_control_observations': anonymous,
              'incomplete_dom_slice': bool(unfinished or last_more),
@@ -146,6 +150,7 @@ def export(input_dir, out, video_id, scope, stop_reason, page_count=None, overwr
         'mode':'browser-ui','completeness':'unverified',
         'scope_status':'visible_bottom' if scope=='bottom' and not any(audit.values()) else 'partial',
         **audit,
+        'image_only_count':sum(c.get('media')=='image_only' for c in top+replies),
         'stop_scope':scope,'stop_reason':stop_reason,
         'top_count':len(top),'reply_count':len(replies),'total_count':len(top)+len(replies),
         'page_count_text':page_count,'page_count_approx':observed,
@@ -167,6 +172,8 @@ def export(input_dir, out, video_id, scope, stop_reason, page_count=None, overwr
                   f"- 仍待核对的展开入口（已关联父楼）：{audit['unexpanded_controls']}，无法关联的入口出现 {audit['unattributed_control_observations']} 次。",
                   f"- 采集状态：{'已到可见末尾' if summary['scope_status']=='visible_bottom' else '部分读取或未核实末尾'}，使用内容指纹 {summary['synthetic_id_count']} 条。",
                   ''])
+    lines.extend([f"- 纯图片记录：{summary['image_only_count']} 条（已计入，未识别图片内容）。",
+                  f"- 已见 ID 但未读到正文的记录：{summary['unreadable_id_count']} 条（不计入已读）。", ''])
     by_parent={}
     for reply in replies:by_parent.setdefault(reply['parent_cid'],[]).append(reply)
     for item in top:

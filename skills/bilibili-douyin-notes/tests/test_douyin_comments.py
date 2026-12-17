@@ -66,6 +66,12 @@ class CommentsTest(unittest.TestCase):
         a=self.export('limit',None)
         self.assertEqual((a['synthetic_id_count'],a['scope_status'],a['page_count_difference']),(1,'partial',None))
 
+    def test_image_and_unreadable_ids(self):
+        self.capture([dict(cid='124',text='[image]',media='image_only')],skipped=['123','124','123'])
+        a=self.export()
+        self.assertEqual((a['image_only_count'],a['total_count'],a['unreadable_id_count']),(1,1,1))
+        self.assertEqual(a['scope_status'],'partial')
+
     def test_large_overlap(self):
         rows=[dict(cid=str(i),text='sample',replies=[dict(cid=f'{i}.{j}',text='reply') for j in range(2 if i<509 else 1)]) for i in range(552)]
         for n in range(0,552,20): self.capture(rows[n:n+25])
