@@ -148,3 +148,53 @@ test('foreign parent cannot satisfy a linked reply lookup',()=>{
   const p=response([row(sub,{reply_comment:[row(target,{reply_id:sub})]})]);
   assert.throws(()=>decode(id,{...req,target,targetParent:pid},p),/wrong-target-parent/);
 });
+
+test('dual separates cursors, shares thread jobs and counts distinct new top IDs',async t=>{
+  const dir=folder(t),calls=[];
+  const baseline={video_id:id,comments:[{cid:pid,parent_cid:null,reply_count:0}]};
+  const third='3000000000000000088',child='3000000000000000089';
+  const q=[response([row(pid),row(sub)]),response([row(sub)],{cursor:7,has_more:1}),
+    response([row(third,{reply_comment_total:1})]),response([row(child,{reply_id:third})],{total:1})];
+  const o={id,dir,local:true,dual:true,baseline};
+  const s=await collect(o,async(url,view)=>{
+    const a=new URL(url).searchParams;
+    calls.push([view,a.get('cursor'),a.get('comment_id')]);
+    return q.shift();
+  });
+  assert.deepEqual(calls,[['profile','0',null],['guest','0',null],['guest','7',null],['profile','0',third]]);
+  assert.deepEqual([s.top,s.new_top,s.new_replies,s.top_views.shared,s.top_views.union],[3,2,1,1,3]);
+  assert.equal(s.top_views.profile.new_only,0);
+  assert.equal(s.top_views.guest.new_only,1);
+  assert.equal(s.top_end,true);
+  assert.deepEqual((await collect({...o,resume:true},()=>assert.fail())).top_views,s.top_views);
+});
+test('dual refuses implicit profile access, preserves partial data and resumes in the right session',async t=>{
+  const dir=folder(t);
+  const o={id,dir,dual:true,local:true};
+  await assert.rejects(collect({...o,local:false},null),/dual-requires/);
+  const q=[response([row(pid)]),{status:429}];
+  await assert.rejects(collect(o,async()=>q.shift()),/rate-limited/);
+  assert.equal(read(dir,'progress').top_end,false);
+  assert.equal(read(dir,'archive').comments.length,1);
+  await assert.rejects(collect({...o,dual:false,resume:true},null),/different-run/);
+  const s=await collect({...o,resume:true},async(url,view)=>{
+    assert.equal(view,'guest');return response([row(pid)]);
+  });
+  assert.equal(s.top_views.shared,1);
+});
+test('incremental replies reuse matched counts only when both views agree',async t=>{
+  const dir=folder(t);
+  const baseline={video_id:id,comments:[{cid:pid,parent_cid:null,reply_count:1},{cid:sub,parent_cid:pid}]};
+  const o={dir,id,baseline,local:true,dual:true,gapsOnly:true};
+  await assert.rejects(collect({...o,baseline:null},null),/gaps-requires/);
+  const one=response([row(pid,{reply_comment_total:1})]);
+  const q=[one,one];
+  const s=await collect(o,async()=>q.shift());
+  assert.deepEqual([s.reused_threads,s.ended,s.new_replies,s.merged],[1,0,0,2]);
+  assert.equal(read(dir,'reply_audit')[0].reused,true);
+  await assert.rejects(collect({...o,gapsOnly:false,resume:true},null),/different-run/);
+  const seq=[one,response([row(pid,{reply_comment_total:2})]),response([row(sub,{reply_id:pid}),
+    row('3000000000000000080',{reply_id:pid})])];
+  const x=await collect({...o,dir:folder(t)},async()=>seq.shift());
+  assert.deepEqual([x.reused_threads,x.ended,x.new_replies],[0,1,1]);
+});

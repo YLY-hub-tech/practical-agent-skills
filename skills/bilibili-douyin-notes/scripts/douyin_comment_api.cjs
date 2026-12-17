@@ -74,7 +74,12 @@ function baselineMap(id, baseline) {
 // The optional overlap uses the same returned cursor with a smaller preceding page.
 // The primary chain still reads its regular pages on BOTH sides of the boundary.
 class Run {
-  constructor(id, baseline, size) {
+  constructor(id, baseline, size, dual, gapsOnly) {
+    this.gapsOnly=gapsOnly;
+    this.skipped=new Set();
+    this.changed=new Set();
+    this.dual=dual;
+    this.roots={profile:new Set(),guest:new Set()};
     this.id=id;this.old=baselineMap(id,baseline);this.size=size;
     this.items=new Map();this.index=new Map();
     this.jobs=new Set();this.traces=new Map();this.totals=[];this.pages=0;this.observed=0;
@@ -122,10 +127,16 @@ class Run {
         if (t.seen.has(c)) t.duplicates++;
         t.seen.add(c);
       }
+      if (this.dual && !k && !r.parent_cid && !p.target)
+        this.roots[p.phase.startsWith('guest-')?'guest':'profile'].add(c);
       const old=this.items.get(c);
       if (!old || !old.text && r.text) this.items.set(c,r);
       if (k && p.phase==='list' && !Object.hasOwn(r,'reply_to_cid')) this.legacy.add(k);
       if (k && isID(r.reply_to_cid)) this.references.set(r.reply_to_cid,k);
+      if (this.gapsOnly) {
+        if (r.parent_cid && !this.old.has(c)) this.changed.add(r.parent_cid);
+        if (!r.parent_cid && this.old.get(c)?.reply_count!==r.reply_count) this.changed.add(c);
+      }
       this.note(r);
     }
     t.pages++; t.flat=t.seen.size===before ? t.flat+1 : 0;
@@ -133,12 +144,12 @@ class Run {
     if (!k && p.total!==null && this.totals.at(-1)!==p.total) this.totals.push(p.total);
     this.pages++;this.traces.set(key,t);
   }
-  async chain(parent, pull) {
-    const primary=(parent||'top')+'/list';
+  async chain(parent, pull, prefix='') {
+    const primary=(parent||'top')+'/'+prefix+'list';
     const size=parent ? 50 : this.size;
     let cursor=0, edge=null;
     while (true) {
-      const p=await pull({parent,phase:'list',from:cursor,size});
+      const p=await pull({parent,phase:prefix+'list',from:cursor,size});
       if (cursor<499 && p.next>=499 && p.more) edge=cursor;
       if (!p.more) break;
       check(this.traces.get(primary).flat<4,'no-progress');
@@ -146,18 +157,18 @@ class Run {
     }
     const t=this.traces.get(primary);
     if (edge!==null && (t.duplicates || t.total>t.seen.size)) {
-      const first=await pull({parent,phase:'overlap',from:edge,size:499-edge});
-      if (first.more && first.next===499) await pull({parent,phase:'overlap',from:first.next,size:50});
+      const first=await pull({parent,phase:prefix+'overlap',from:edge,size:499-edge});
+      if (first.more && first.next===499) await pull({parent,phase:prefix+'overlap',from:first.next,size:50});
     }
   }
-  async recheckTop(pull) {
-    const main=this.traces.get('top/list');
+  async recheckTop(pull, prefix='') {
+    const main=this.traces.get('top/'+prefix+'list');
     if (!main.duplicates || main.next<=500 || main.total<=main.seen.size) return;
     // A regular page can advance from below 500 to e.g. 540 while the ranked
     // and chronological segments share IDs. Recheck only the unstable prefix.
     for (const size of [50,20]) {
       if (size===this.size) continue;
-      const phase='prefix-'+size;
+      const phase=prefix+'prefix-'+size;
       let from=0;
       while (from<=500) {
         const p=await pull({parent:null,phase,from,size});
@@ -166,6 +177,16 @@ class Run {
         from=p.next;
       }
     }
+  }
+  async thread(pid,pull) {
+    if (this.traces.has(pid+'/list')) return;
+    const count=integer(this.items.get(pid)?.reply_count);
+    if (this.gapsOnly && count>0 && !this.changed.has(pid) && this.index.get(pid)?.size===count) {
+      this.skipped.add(pid);
+      return;
+    }
+    this.skipped.delete(pid);
+    await this.chain(pid,pull);
   }
   async locate(pull) {
     // Old journals lack reply references. Refresh only threads with a positive gap.
@@ -193,7 +214,24 @@ class Run {
       if (!this.items.has(target))
         await pull({parent:null,phase:'locate',target,targetParent,from:0,size:20});
     }
-    for (const pid of this.jobs) if (!this.traces.has(pid+'/list')) await this.chain(pid,pull);
+    for (const pid of this.jobs) await this.thread(pid,pull);
+  }
+  viewStats() {
+    // Ordinary top-level lists, including overlap and alternate page sizes.
+    // Directed lookups and replies must not inflate either session's coverage.
+    const {profile,guest}=this.roots;
+    const one=(own,other,phase)=>{
+      const main=this.traces.get('top/'+phase);
+      let unique=0, fresh=0;
+      for (const id of own) if (!other.has(id)) {
+        unique++;
+        if (!this.old.has(id)) fresh++;
+      }
+      return {main_pages:main?.pages||0,ended:main?.more===0,reported:main?.total??null,
+        top:own.size,only:unique,new_only:fresh};
+    };
+    const a=one(profile,guest,'list'),b=one(guest,profile,'guest-list');
+    return {profile:a,guest:b,shared:a.top-a.only,union:a.top+b.only};
   }
   summary(state, reason) {
     const current=[...this.items.values()];
@@ -204,11 +242,13 @@ class Run {
       const q=this.traces.get(k+'/list'), merged=this.index.get(k)?.size||0;
       const delta=q?.total==null?null:q.total-merged;
       if (delta) gaps.push(delta);
-      threads.push({parent_cid:k,reported:q?.total??null,pages:q?.pages||0,ended:q?.more===0,
+      threads.push({parent_cid:k,...(this.gapsOnly?{reused:this.skipped.has(k)}:{}),reported:q?.total??null,pages:q?.pages||0,ended:q?.more===0,
         primary_unique:q?.seen.size||0,duplicate_rows:q?.duplicates||0,merged,difference:delta});
     }
     return {video_id:this.id,state,reason,pages:this.pages,totals:this.totals,reported:total,
-      top_end:this.traces.get('top/list')?.more===0,threads:threads.length,ended:threads.filter(x=>x.ended).length,
+      ...(this.dual?{top_views:this.viewStats()}:{}),
+      ...(this.gapsOnly?{reused_threads:this.skipped.size}:{}),
+      top_end:this.traces.get('top/list')?.more===0&&(!this.dual||this.traces.get('top/guest-list')?.more===0),threads:threads.length,ended:threads.filter(x=>x.ended).length,
       top,replies:current.length-top,unique:current.length,duplicate_rows:this.observed-current.length,
       baseline:this.old.size,new_top:fresh.filter(x=>!x.parent_cid).length,new_replies:fresh.filter(x=>x.parent_cid).length,
       merged:union,current_difference:total===null?null:total-current.length,
@@ -253,10 +293,12 @@ function exportRun(dir, run, state, reason) {
   return status;
 }
 
-async function collect({id,dir,baseline=null,size=50,resume=false,local=false},request) {
+async function collect({id,dir,baseline=null,size=50,resume=false,gapsOnly=false,dual=false,local=false},request) {
+  check(!gapsOnly || baseline,'gaps-requires-baseline');
+  check(!dual || local,'dual-requires-local-profile');
   check(isID(id) && integer(size)===size && size>=5 && size<=50,'invalid-options');
-  const run=new Run(id,baseline,size), log=path.join(dir,'pages'), manifest=path.join(dir,'run.json');
-  const options={version:1,video_id:id,baseline:digest(baseline),size,local};
+  const run=new Run(id,baseline,size,dual,gapsOnly), log=path.join(dir,'pages'), manifest=path.join(dir,'run.json');
+  const options={version:1,video_id:id,baseline:digest(baseline),size,local,...(dual?{dual:true}:{}),...(gapsOnly?{gapsOnly:true}:{})};
   if (resume) {
     check(fs.existsSync(manifest) && digest(read(manifest))===digest(options),'different-run');
   } else {
@@ -282,7 +324,8 @@ async function collect({id,dir,baseline=null,size=50,resume=false,local=false},r
       check(!fs.existsSync(path.join(dir,'STOP')),'user-stop');
       const url=new URL(requestURL(id,req.parent,req.from,req.size));
       if (req.target) url.searchParams.set('insert_ids',req.target);
-      page=decode(id,req,await request(url.href));
+      const view=local && !req.phase.startsWith('guest-')?'profile':'guest';
+      page=decode(id,req,await request(url.href,view));
       page.seq=seq;
     }
     run.merge(page);
@@ -291,13 +334,18 @@ async function collect({id,dir,baseline=null,size=50,resume=false,local=false},r
   };
   try {
     await run.chain(null,pull);
+    if (dual) {
+      await run.chain(null,pull,'guest-');
+      await run.recheckTop(pull);
+      await run.recheckTop(pull,'guest-');
+    }
     const parents=[...run.jobs].sort((a,b)=>{
       const count=k=>integer((run.items.get(k)||run.old.get(k))?.reply_count)||run.index.get(k)?.size||0;
       return count(b)-count(a);
     });
-    for (const pid of parents) await run.chain(pid,pull);
-    await run.recheckTop(pull);
-    for (const pid of run.jobs) if (!run.traces.has(pid+'/list')) await run.chain(pid,pull);
+    for (const pid of parents) await run.thread(pid,pull);
+    if (!dual) await run.recheckTop(pull);
+    for (const pid of run.jobs) await run.thread(pid,pull);
     await run.locate(pull);
     check(run.pages>=previous.length,'unused-journal');
     const result=exportRun(dir,run,'ended',null);
@@ -320,27 +368,46 @@ async function main(args) {
       case '--page-size':opt.size=integer(flags[++i]);break;
       case '--resume':opt.resume=true;break;
       case '--local-profile':opt.local=true;break;
+      case '--dual':opt.dual=true;break;
+      case '--gaps-only':opt.gapsOnly=true;break;
       default:check(false,'unknown-option');
     }
   }
   const target='https://www.douyin.com/video/'+id;
-  let ctx,page,last=0;
+  const contexts=new Map(),pages=new Map();
+  let last=0;
   try {
-    const result=await collect(opt,async url=>{
-      if (!ctx) {
+    const result=await collect(opt,async (url,view)=>{
+      let page=pages.get(view);
+      if (!page) {
+        const persistent=view==='profile';
         const profile=path.join(process.env.LOCALAPPDATA||require('node:os').homedir(),'DouyinCommentsLocal','ChromeProfile');
-        check(!opt.local||fs.existsSync(profile),'missing-profile');
+        check(!persistent||fs.existsSync(profile),'missing-profile');
         const {chromium}=require('playwright');
-        ctx=await chromium.launchPersistentContext(opt.local?profile:'',{channel:'chrome',headless:true,
+        const ctx=await chromium.launchPersistentContext(persistent?profile:'',{channel:'chrome',headless:true,
           args:['--mute-audio'],acceptDownloads:false});
+        contexts.set(view,ctx);
         page=ctx.pages()[0]||await ctx.newPage();
+        pages.set(view,page);
         const landing=await page.goto(target,{waitUntil:'domcontentloaded',timeout:60000});
         check(landing?.ok(),'navigation');
-        await page.waitForTimeout(2400);
+        await page.waitForTimeout(7000);
       }
-      await page.waitForTimeout(Math.max(0,1050-(Date.now()-last)));last=Date.now();
+      await page.waitForTimeout(Math.max(0,(view==='guest'?2200:1200)-(Date.now()-last)));last=Date.now();
       check(page.url().split(/[?#]/)[0]===target,'wrong-page');
-      let timer;
+      let timer, failure=null, status=null;
+      const endpoint=new URL(url);
+      const matches=req=>{
+        const u=new URL(req.url());
+        return u.origin===endpoint.origin && u.pathname===endpoint.pathname &&
+          [...endpoint.searchParams].every(([k,v])=>u.searchParams.get(k)===v);
+      };
+      const observe=res=>{if (matches(res.request())) status=res.status();};
+      const failed=req=>{
+        if (matches(req)) failure=req.failure()?.errorText?.match(/^net::ERR_[A-Z0-9_]+$/)?.[0]||null;
+      };
+      page.on('requestfailed',failed);
+      page.on('response',observe);
       try {
         const reply=await Promise.race([page.evaluate(async({url,target})=>{
           if (location.origin+location.pathname!==target || new URL(url).origin!==location.origin) return {status:0};
@@ -349,10 +416,23 @@ async function main(args) {
           return {status:r.status,body:r.ok?await r.text():''};
         },{url,target}),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),28000)})]);
         check(reply,'timeout');return reply;
-      } finally {clearTimeout(timer);}
+      } catch (e) {
+        if (e.reason) throw e;
+        // Browser events sometimes arrive immediately after the rejected promise.
+        await new Promise(resolve=>setTimeout(resolve,300));
+        if (status===429) check(false,'rate-limited');
+        if (status>=300) check(false,'http-'+status);
+        if (failure) check(false,failure);
+        const message=String(e?.message||'');
+        if (/Failed to fetch|NetworkError/i.test(message)) check(false,'fetch-failed');
+        if (/Target .*closed|has been closed/i.test(message)) check(false,'closed-context');
+        if (/Execution context was destroyed/i.test(message)) check(false,'page-navigated');
+        if (/TimeoutError|timed out/i.test(message)) check(false,'timeout');
+        check(false,'browser-evaluation-error');
+      } finally {clearTimeout(timer);page.off('requestfailed',failed);page.off('response',observe);}
     });
     console.log(JSON.stringify(result));
-  } finally {if(ctx)await ctx.close();}
+  } finally {await Promise.all([...contexts.values()].map(ctx=>ctx.close()));}
 }
 module.exports={collect,decode,requestURL,baselineMap};
 if(require.main===module)main(process.argv.slice(2)).catch(e=>{
