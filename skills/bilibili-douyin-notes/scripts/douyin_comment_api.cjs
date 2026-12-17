@@ -130,7 +130,11 @@ class Run {
       if (this.dual && !k && !r.parent_cid && !p.target)
         this.roots[p.phase.startsWith('guest-')?'guest':'profile'].add(c);
       const old=this.items.get(c);
-      if (!old || !old.text && r.text) this.items.set(c,r);
+      if (this.plan && old) {
+        this.items.set(c,{...old,...r,text:r.text||old.text,media:r.media||old.media,
+          unix:r.unix??old.unix,likes:r.likes??old.likes,
+          ...(!r.parent_cid?{reply_count:r.reply_count??old.reply_count}:{})});
+      } else if (!old || !old.text && r.text) this.items.set(c,r);
       if (k && p.phase==='list' && !Object.hasOwn(r,'reply_to_cid')) this.legacy.add(k);
       if (k && isID(r.reply_to_cid)) this.references.set(r.reply_to_cid,k);
       if (this.gapsOnly) {
@@ -216,6 +220,10 @@ class Run {
     }
     for (const pid of this.jobs) await this.thread(pid,pull);
   }
+  saveWindows(dir) {
+    if (!this.plan) return;
+    write(path.join(dir,'time_series.json'),{video_id:this.id,plan:this.plan,windows:this.windows});
+  }
   viewStats() {
     // Ordinary top-level lists, including overlap and alternate page sizes.
     // Directed lookups and replies must not inflate either session's coverage.
@@ -227,7 +235,10 @@ class Run {
         unique++;
         if (!this.old.has(id)) fresh++;
       }
-      return {main_pages:main?.pages||0,ended:main?.more===0,reported:main?.total??null,
+      const suffix=phase.startsWith('guest-')?'guest-':'';
+      const traces=this.plan ? Array.from({length:this.plan.rounds},(_,i)=>this.traces.get('top/'+suffix+'round-'+(i+1))) : [main];
+      return {main_pages:traces.reduce((n,t)=>n+(t?.pages||0),0),ended:traces.every(t=>t?.more===0),
+        reported:traces.filter(Boolean).at(-1)?.total??null,
         top:own.size,only:unique,new_only:fresh};
     };
     const a=one(profile,guest,'list'),b=one(guest,profile,'guest-list');
@@ -239,6 +250,7 @@ class Run {
     const total=this.totals.at(-1)??null, union=this.old.size+fresh.length;
     const gaps=[],threads=[];
     for (const k of this.jobs) {
+      if (this.plan && !this.items.has(k)) continue;
       const q=this.traces.get(k+'/list'), merged=this.index.get(k)?.size||0;
       const delta=q?.total==null?null:q.total-merged;
       if (delta) gaps.push(delta);
@@ -248,7 +260,11 @@ class Run {
     return {video_id:this.id,state,reason,pages:this.pages,totals:this.totals,reported:total,
       ...(this.dual?{top_views:this.viewStats()}:{}),
       ...(this.gapsOnly?{reused_threads:this.skipped.size}:{}),
-      top_end:this.traces.get('top/list')?.more===0&&(!this.dual||this.traces.get('top/guest-list')?.more===0),threads:threads.length,ended:threads.filter(x=>x.ended).length,
+      ...(this.plan?{scope:'windows',windows_completed:this.windows.length,plan:this.plan}:{}),
+      top_end:this.plan?this.windows.length===this.plan.rounds &&
+        this.windows.every(w=>Object.values(w.views).every(v=>v.ended)):
+        this.traces.get('top/list')?.more===0&&(!this.dual||this.traces.get('top/guest-list')?.more===0),
+      threads:threads.length,ended:threads.filter(x=>x.ended).length,
       top,replies:current.length-top,unique:current.length,duplicate_rows:this.observed-current.length,
       baseline:this.old.size,new_top:fresh.filter(x=>!x.parent_cid).length,new_replies:fresh.filter(x=>x.parent_cid).length,
       merged:union,current_difference:total===null?null:total-current.length,
@@ -266,7 +282,8 @@ function exportRun(dir, run, state, reason) {
     const old=merged.get(c.cid);
     if (!old) merged.set(c.cid,c);
     else merged.set(c.cid,{...old,...c,text:c.text||old.text||'',media:c.media||old.media||'',
-      likes:c.likes??old.likes??null,unix:c.unix??old.unix??null});
+      likes:c.likes??old.likes??null,unix:c.unix??old.unix??null,
+      ...(!c.parent_cid && c.reply_count==null && old.reply_count!=null ? {reply_count:old.reply_count} : {})});
   }
   for (const [file,rows] of [['comments_top',current.filter(c=>!c.parent_cid)],
       ['comments_replies',current.filter(c=>c.parent_cid)],['new_comments',added],['reply_audit',thread_rows]]) {
@@ -289,16 +306,116 @@ function exportRun(dir, run, state, reason) {
     for (const sub of children.get(cid)||[]) markdown.push('  - '+line(sub));
   }
   fs.writeFileSync(path.join(dir,'评论全文.md'),markdown.join('\n')+'\n','utf8');
+  run.saveWindows(dir);
   write(path.join(dir,'capture_summary.json'),status);
   return status;
 }
 
-async function collect({id,dir,baseline=null,size=50,resume=false,gapsOnly=false,dual=false,local=false},request) {
+// Compare returned IDs, never infer the platform's ranking rule from a single response.
+function compareOrder(before, after) {
+  const a=new Set(before), b=new Set(after);
+  const first=[...a].filter(id=>b.has(id)), second=[...b].filter(id=>a.has(id));
+  return {common:first.length,entered:b.size-first.length,left:a.size-first.length,
+    moved_common:first.filter((id,i)=>id!==second[i]).length,
+    identical:before.length===after.length && before.every((id,i)=>id===after[i])};
+}
+function summarizeView(pages,previous) {
+  const positions=new Map(previous?.pages.map(p=>[p.from,p]));
+  const all=[], first=new Map(), slices=[];
+  let timeRises=0,likeRises=0,last;
+  for (const p of pages) {
+    const top=p.rows.filter(c=>!c.parent_cid);
+    const ids=top.map(c=>c.cid), prev=positions.get(p.from);
+    const diff=prev && prev.size===p.size ? compareOrder(prev.ids,ids) : null;
+    slices.push({seq:p.seq,received:p.received,from:p.from,size:p.size,next:p.next,
+      total:p.total,more:p.more,ids,vs_previous:diff});
+    for (const c of top) {
+      all.push(c.cid);
+      if (first.has(c.cid)) continue;
+      if (last?.unix!=null && c.unix!=null && c.unix>last.unix) timeRises++;
+      if (last?.likes!=null && c.likes!=null && c.likes>last.likes) likeRises++;
+      first.set(c.cid,c);last=c;
+    }
+  }
+  const ids=[...first.keys()];
+  return {top:ids.length,duplicates:all.length-ids.length,ended:pages.at(-1).more===0,
+    time_increases:timeRises,like_increases:likeRises,
+    vs_previous:previous?compareOrder(previous.pages.flatMap(p=>p.ids),all):null,pages:slices};
+}
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function sampleWindows(run,pull,previous,dir,wait,progress) {
+  const {rounds,intervalSeconds,samplePages}=run.plan;
+  const views=run.dual?['profile','guest']:[run.primary];
+  for (let i=0;i<rounds;i++) {
+    const prev=run.windows.at(-1);
+    if (prev && run.pages>=previous) {
+      const due=Date.parse(prev.finished)+1000*intervalSeconds;
+      check(Number.isFinite(due) && due<=Date.now()+1000*intervalSeconds,'invalid-clock');
+      while (Date.now()<due) {
+        check(!fs.existsSync(path.join(dir,'STOP')),'user-stop');
+        await wait(Math.min(1000,due-Date.now()));
+      }
+    }
+    const before=new Set(run.items.keys());
+    const firstSeq=run.pages+1;
+    const window={round:i+1,views:{},new_top:0,new_previews:0,resume_pages:[]};
+    for (const view of views) {
+      const phase=(view==='guest'?'guest-':'')+'round-'+(i+1);
+      let from=0;
+      const pages=[];
+      for (let j=0;j<samplePages;j++) {
+        const p=await pull({parent:null,phase,from,size:run.size});
+        check(Number.isFinite(Date.parse(p.received)),'journal-time');
+        if (p.after_resume) window.resume_pages.push(p.seq);
+        pages.push(p);
+        if (!p.more) break;
+        check(run.traces.get('top/'+phase).flat<4,'no-progress');
+        from=p.next;
+      }
+      window.started??=pages[0].received;
+      window.finished=pages.at(-1).received;
+      window.views[view]=summarizeView(pages,prev?.views[view]);
+    }
+    window.span_ms=Date.parse(window.finished)-Date.parse(window.started);
+    check(window.span_ms>=0,'journal-time');
+    window.interrupted=window.resume_pages.some(seq=>seq!==firstSeq);
+    for (const v of Object.values(window.views)) {
+      if (window.interrupted) v.time_increases=v.like_increases=null;
+      if (window.interrupted || prev?.interrupted) v.vs_previous=null;
+    }
+    for (const [id,row] of run.items) {
+      if (!before.has(id) && !run.old.has(id))
+        window[row.parent_cid?'new_previews':'new_top']++;
+    }
+    if (prev) check(Date.parse(window.started)-Date.parse(prev.finished)>=intervalSeconds*1000,'short-interval');
+    run.windows.push(window);
+    if (run.pages>=previous) {
+      run.saveWindows(dir);
+      progress('running');
+    }
+  }
+  // A bounded revisit only inspects reply threads of parents seen in these windows.
+  for (const pid of run.jobs) if (run.items.has(pid)) await run.thread(pid,pull);
+}
+
+async function collect({id,dir,baseline=null,size=50,resume=false,gapsOnly=false,dual=false,local=false,
+    rounds,intervalSeconds,samplePages},request,wait=pause) {
+  let plan=null;
+  if (rounds!==undefined || intervalSeconds!==undefined || samplePages!==undefined) {
+    if (samplePages===undefined) samplePages=11;
+    check(Number.isInteger(rounds)&&rounds>=2&&rounds<=8 &&
+      Number.isInteger(intervalSeconds)&&intervalSeconds>=30&&intervalSeconds<=86400 &&
+      Number.isInteger(samplePages)&&samplePages>=1&&samplePages<=100,'invalid-window-plan');
+    check(baseline?.comments?.length,'windows-require-baseline');
+    plan={rounds,intervalSeconds,samplePages};
+    gapsOnly=true;
+  }
   check(!gapsOnly || baseline,'gaps-requires-baseline');
   check(!dual || local,'dual-requires-local-profile');
   check(isID(id) && integer(size)===size && size>=5 && size<=50,'invalid-options');
   const run=new Run(id,baseline,size,dual,gapsOnly), log=path.join(dir,'pages'), manifest=path.join(dir,'run.json');
-  const options={version:1,video_id:id,baseline:digest(baseline),size,local,...(dual?{dual:true}:{}),...(gapsOnly?{gapsOnly:true}:{})};
+  run.plan=plan;run.windows=[];run.primary=local?'profile':'guest';
+  const options={version:1,...(plan?{plan}:{}),video_id:id,baseline:digest(baseline),size,local,...(dual?{dual:true}:{}),...(gapsOnly?{gapsOnly:true}:{})};
   if (resume) {
     check(fs.existsSync(manifest) && digest(read(manifest))===digest(options),'different-run');
   } else {
@@ -313,6 +430,7 @@ async function collect({id,dir,baseline=null,size=50,resume=false,gapsOnly=false
     const {thread_rows,...status}=run.summary(state,reason);
     write(path.join(dir,'progress.json'),status);
   };
+  let retries=0;
   const pull=async req=>{
     const seq=run.pages+1, location=path.join(log,name(seq));
     let page;
@@ -325,28 +443,49 @@ async function collect({id,dir,baseline=null,size=50,resume=false,gapsOnly=false
       const url=new URL(requestURL(id,req.parent,req.from,req.size));
       if (req.target) url.searchParams.set('insert_ids',req.target);
       const view=local && !req.phase.startsWith('guest-')?'profile':'guest';
-      page=decode(id,req,await request(url.href,view));
+      let response,retried=false;
+      try {
+        response=await request(url.href,view);
+      } catch (e) {
+        // A single retry of the same read, only after a transient transport failure.
+        if (!plan || retries>=3 || !['fetch-failed','net::ERR_CONNECTION_RESET','net::ERR_NETWORK_CHANGED'].includes(e.reason)) throw e;
+        progress('waiting-retry',e.reason);
+        for (let i=0;i<10;i++) {
+          await wait(1000);
+          check(!fs.existsSync(path.join(dir,'STOP')),'user-stop');
+        }
+        response=await request(url.href,view);
+        retried=true;
+      }
+      page=decode(id,req,response);
+      if (retried) page.after_retry=true;
       page.seq=seq;
+      if (plan && previous.length && seq===previous.length+1) page.after_resume=true;
     }
+    if (page.after_retry) retries++;
     run.merge(page);
     if (seq>previous.length) {write(location,page);progress('running');}
     return page;
   };
   try {
-    await run.chain(null,pull);
-    if (dual) {
-      await run.chain(null,pull,'guest-');
-      await run.recheckTop(pull);
-      await run.recheckTop(pull,'guest-');
+    if (plan) {
+      await sampleWindows(run,pull,previous.length,dir,wait,progress);
+    } else {
+      await run.chain(null,pull);
+      if (dual) {
+        await run.chain(null,pull,'guest-');
+        await run.recheckTop(pull);
+        await run.recheckTop(pull,'guest-');
+      }
+      const parents=[...run.jobs].sort((a,b)=>{
+        const count=k=>integer((run.items.get(k)||run.old.get(k))?.reply_count)||run.index.get(k)?.size||0;
+        return count(b)-count(a);
+      });
+      for (const pid of parents) await run.thread(pid,pull);
+      if (!dual) await run.recheckTop(pull);
+      for (const pid of run.jobs) await run.thread(pid,pull);
+      await run.locate(pull);
     }
-    const parents=[...run.jobs].sort((a,b)=>{
-      const count=k=>integer((run.items.get(k)||run.old.get(k))?.reply_count)||run.index.get(k)?.size||0;
-      return count(b)-count(a);
-    });
-    for (const pid of parents) await run.thread(pid,pull);
-    if (!dual) await run.recheckTop(pull);
-    for (const pid of run.jobs) await run.thread(pid,pull);
-    await run.locate(pull);
     check(run.pages>=previous.length,'unused-journal');
     const result=exportRun(dir,run,'ended',null);
     progress('ended');return result;
@@ -369,6 +508,9 @@ async function main(args) {
       case '--resume':opt.resume=true;break;
       case '--local-profile':opt.local=true;break;
       case '--dual':opt.dual=true;break;
+      case '--rounds':opt.rounds=integer(flags[++i]);break;
+      case '--interval-seconds':opt.intervalSeconds=integer(flags[++i]);break;
+      case '--sample-pages':opt.samplePages=integer(flags[++i]);break;
       case '--gaps-only':opt.gapsOnly=true;break;
       default:check(false,'unknown-option');
     }
@@ -422,6 +564,7 @@ async function main(args) {
         await new Promise(resolve=>setTimeout(resolve,300));
         if (status===429) check(false,'rate-limited');
         if (status>=300) check(false,'http-'+status);
+        if (status!=null) check(false,'incomplete-response');
         if (failure) check(false,failure);
         const message=String(e?.message||'');
         if (/Failed to fetch|NetworkError/i.test(message)) check(false,'fetch-failed');
@@ -434,7 +577,7 @@ async function main(args) {
     console.log(JSON.stringify(result));
   } finally {await Promise.all([...contexts.values()].map(ctx=>ctx.close()));}
 }
-module.exports={collect,decode,requestURL,baselineMap};
+module.exports={collect,decode,requestURL,baselineMap,compareOrder};
 if(require.main===module)main(process.argv.slice(2)).catch(e=>{
   console.error(e.reason||'browser-or-file-error');process.exitCode=1;
 });

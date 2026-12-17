@@ -198,3 +198,114 @@ test('incremental replies reuse matched counts only when both views agree',async
   const x=await collect({...o,dir:folder(t)},async()=>seq.shift());
   assert.deepEqual([x.reused_threads,x.ended,x.new_replies],[0,1,1]);
 });
+
+function clock(t) {
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,0,1)});
+  return async ms=>t.mock.timers.tick(ms);
+}
+const history={video_id:id,comments:[{cid:pid,parent_cid:null,text:'prior',reply_count:0}]};
+const plan={id,baseline:history,rounds:2,intervalSeconds:30,samplePages:1};
+test('windows measure shared-ID order, not shifts from insertions or repeats',()=>{
+  const {compareOrder}=require('../scripts/douyin_comment_api.cjs');
+  assert.deepEqual(compareOrder(['a','b','b'],['x','a','b']),{common:2,entered:1,left:0,moved_common:0,identical:false});
+  assert.deepEqual(compareOrder(['a','b','c'],['c','b']),{common:2,entered:0,left:1,moved_common:2,identical:false});
+});
+test('bounded dual windows preserve history and count newly returned IDs once across both routes',async t=>{
+  const dir=folder(t),tick=clock(t),calls=[],extra='3000000000000000050',child='3000000000000000051';
+  const page=rows=>response(rows,{has_more:1,total:100});
+  const queue=[page([row(pid),row(sub)]),page([row(pid)]),
+    page([row(sub),row(pid)]),page([row(extra,{reply_comment_total:1}),row(sub)]),
+    response([row(child,{reply_id:extra})],{total:1})];
+  const s=await collect({...plan,dir,dual:true,local:true},async(url,view)=>{
+    calls.push([view,Date.now()]);return queue.shift();
+  },tick);
+  assert.deepEqual(calls.map(x=>x[0]),['profile','guest','profile','guest','profile']);
+  assert.equal(calls[2][1]-calls[1][1],30000);
+  assert.deepEqual([s.windows_completed,s.top_end,s.new_top,s.new_replies,s.merged],[2,false,2,1,4]);
+  const w=read(dir,'time_series').windows;
+  assert.deepEqual(w.map(r=>r.new_top),[1,1]);
+  assert.equal(w[1].views.profile.vs_previous.moved_common,2);
+  assert.equal(w[1].views.guest.pages[0].vs_previous.entered,2);
+  assert.equal(s.top_views.shared,2);
+  assert.equal(s.top_views.guest.main_pages,2);
+  assert.equal(s.top_views.guest.ended,false);
+});
+test('windows resume after a blocked page, reject option drift and replay without network or delays',async t=>{
+  const dir=folder(t),tick=clock(t),o={...plan,dir,dual:true,local:true};
+  const q=[response([row(pid)]),response([row(pid)]),response([row(pid)]),{status:429}];
+  await assert.rejects(collect(o,async()=>q.shift(),tick),/rate-limited/);
+  assert.equal(read(dir,'capture_summary').windows_completed,1);
+  await assert.rejects(collect({...o,resume:true,intervalSeconds:31},null,tick),/different-run/);
+  const replay={...o,resume:true};
+  await tick(24*60*60*1000);
+  let calls=0;
+  const r=await collect(replay,async(u,v)=>{calls++;assert.equal(v,'guest');return response([row(sub)]);},()=>assert.fail());
+  assert.equal(calls,1);assert.equal(r.top_end,true);assert.equal(r.new_top,1);
+  const later=read(dir,'time_series').windows[1];
+  assert.equal(later.interrupted,true);
+  assert.deepEqual(later.resume_pages,[4]);
+  assert.equal(later.span_ms,86400000);
+  assert.equal(later.views.guest.vs_previous,null);
+  assert.equal(later.views.guest.time_increases,null);
+  assert.equal((await collect(replay,()=>assert.fail(),()=>assert.fail())).merged,2);
+  assert.deepEqual(read(dir,'time_series').windows[1],later);
+});
+test('STOP works during the interval and resume waits only the remainder',async t=>{
+  const dir=folder(t),tick=clock(t),o={...plan,dir},stop=path.join(dir,'STOP');
+  let calls=0;
+  const readOne=async()=>{calls++;return response([row(pid)]);};
+  await assert.rejects(collect(o,readOne,async ms=>{await tick(ms);fs.writeFileSync(stop,'');}),/user-stop/);
+  assert.equal(calls,1);
+  const start=Date.now();
+  fs.unlinkSync(stop);
+  await collect({...o,resume:true},readOne,tick);
+  assert.equal(Date.now()-start,29000);
+  assert.equal(calls,2);
+});
+test('invalid or unbounded schedules never open a session',async t=>{
+  for(const x of [{baseline:null},{rounds:1},{rounds:9},{intervalSeconds:0},{samplePages:0},{samplePages:101},{rounds:undefined}]){
+    await assert.rejects(collect({...plan,dir:folder(t),...x},()=>assert.fail()),/windows-require-baseline|invalid-window-plan/);
+  }
+});
+test('different cursors are not compared; reply counts changed later trigger V2 only for observed parents',async t=>{
+  const dir=folder(t),tick=clock(t),other='3000000000000000011';
+  const o={...plan,dir,samplePages:2,baseline:{video_id:id,comments:[...history.comments,{cid:other,parent_cid:null,reply_count:2}]}};
+  const q=[response([row(pid)],{has_more:1,cursor:7}),response([row(pid)]),
+    response([row(pid,{reply_comment_total:1})],{has_more:1,cursor:9}),response([row(pid,{reply_comment_total:1})]),
+    response([row(sub,{reply_id:pid})],{total:1})];
+  const s=await collect(o,async()=>q.shift(),tick);
+  const w=read(dir,'time_series').windows;
+  assert.equal(w[1].views.guest.pages[1].vs_previous,null);
+  assert.equal(w[0].views.guest.duplicates,1);
+  assert.equal(s.threads,1);assert.equal(s.ended,1);assert.equal(s.new_replies,1);
+  assert.equal(read(dir,'archive').comments[0].reply_count,1);
+});
+test('missing current reply totals keep history; a real zero overrides it',async t=>{
+  const baseline={video_id:id,comments:[{cid:pid,parent_cid:null,reply_count:1}]};
+  const tick=clock(t);
+  for(const n of [undefined,0]){
+    const dir=folder(t);
+    const a=response([row(pid,{reply_comment_total:n})]);
+    const q=[a,a,response([row(sub,{reply_id:pid})],{total:1})];
+    await collect({...plan,dir,baseline},async()=>q.shift(),tick);
+    assert.equal(read(dir,'archive').comments[0].reply_count,n??1);
+  }
+});
+test('a timed network interruption retries the same cursor once without duplicating rows or retrying access errors',async t=>{
+  const tick=clock(t),dir=folder(t),calls=[];
+  const s=await collect({...plan,dir},async(url,view)=>{
+    calls.push([url,view,Date.now()]);
+    if(calls.length===1) throw Object.assign(Error(),{reason:'fetch-failed'});
+    return response([row(pid)]);
+  },tick);
+  assert.equal(calls.length,3);
+  assert.equal(calls[1][2]-calls[0][2],10000);
+  assert.deepEqual(calls[0].slice(0,2),calls[1].slice(0,2));
+  assert.equal(read(dir,'pages/000001').after_retry,true);
+  assert.equal(s.pages,2);
+  for(const reason of ['http-403','rate-limited','fetch-failed']){
+    let n=0;
+    await assert.rejects(collect({...plan,dir:folder(t)},async()=>{n++;throw Object.assign(Error(reason),{reason});},tick),new RegExp(reason));
+    assert.equal(n,reason==='fetch-failed'?2:1);
+  }
+});
