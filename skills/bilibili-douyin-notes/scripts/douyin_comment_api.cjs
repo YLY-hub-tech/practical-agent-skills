@@ -1,0 +1,314 @@
+'use strict';
+// One public video per run. Only normalized comment fields are persisted.
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const check = (ok, reason) => { if (!ok) throw Object.assign(new Error(reason), {reason}); };
+const isID = s => typeof s === 'string' && /^\d{10,24}$/.test(s);
+const integer = x => (typeof x === 'number' || typeof x === 'string' && /^\d+$/.test(x))
+  && Number.isSafeInteger(Number(x)) && Number(x) >= 0 ? Number(x) : null;
+const now = () => new Date().toISOString();
+const digest = obj => crypto.createHash('sha256').update(JSON.stringify(obj)).digest('hex');
+const read = f => JSON.parse(fs.readFileSync(f, 'utf8').replace(/^\uFEFF/,''));
+function write(file, data) {
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(data)+'\n', 'utf8');
+  fs.renameSync(tmp, file);
+}
+function requestURL(id, parent, cursor, size) {
+  check(isID(id) && (parent===null || isID(parent)), 'invalid-id');
+  check(integer(cursor)===cursor && integer(size)===size && size>=1 && size<=50, 'invalid-page');
+  const url = new URL(parent ? '/aweme/v2/web/comment/list/reply/' : '/aweme/v1/web/comment/list/', 'https://www.douyin.com');
+  const target = parent ? {item_id:id, comment_id:parent} : {aweme_id:id};
+  url.search = new URLSearchParams({device_platform:'webapp', aid:'6383', channel:'channel_pc_web',
+    ...target, cursor:String(cursor), count:String(size), item_type:'0', cut_version:'1'});
+  return url.href;
+}
+function clean(c, id, parent) {
+  check(c && isID(c.cid), 'invalid-cid');
+  check(c.aweme_id == null ? !!parent : c.aweme_id===id, 'wrong-video');
+  if (parent && c.reply_id && String(c.reply_id)!=='0') check(c.reply_id===parent, 'wrong-thread');
+  const text = typeof c.text==='string' ? c.text : '';
+  const media = c.image_list?.length ? (text.trim()?'image_with_text':'image_only') : c.sticker?'sticker':'';
+  const unix = integer(c.create_time);
+  return {cid:c.cid, parent_cid:parent, text, media, likes:integer(c.digg_count), unix,
+    ...(!parent ? {reply_count:integer(c.reply_comment_total)} : {})};
+}
+function decode(id, req, response) {
+  if (response.status===429) check(false,'rate-limited');
+  check(response.status===200,'http-failure');
+  check(response.body?.trim(), 'empty-body');
+  let obj;
+  try { obj = JSON.parse(response.body); } catch { check(false,'non-json'); }
+  check(integer(obj?.status_code)===0, 'business-status');
+  const more = integer(obj.has_more), next = integer(obj.cursor);
+  check((more===0||more===1) && (Array.isArray(obj.comments) || more===0&&obj.comments===null),'no-confirmed-list');
+  check(!more || next!==null && next>req.from, 'cursor-stalled');
+  check(!more || next-req.from<=req.size, 'cursor-jump');
+  const rows=[];
+  for (const c of obj.comments || []) {
+    rows.push(clean(c,id,req.parent));
+    if (!req.parent && Array.isArray(c.reply_comment)) {
+      for (const sub of c.reply_comment) rows.push(clean(sub,id,c.cid));
+    }
+  }
+  return {video_id:id,...req,received:now(),total:integer(obj.total),count:obj.comments?.length||0,
+    more,next,rows};
+}
+function baselineMap(id, baseline) {
+  if (!baseline) return new Map();
+  check(baseline.video_id===id && Array.isArray(baseline.comments),'baseline-video');
+  const old=new Map();
+  for (const row of baseline.comments) {
+    check(isID(row.cid) && !old.has(row.cid) && (row.parent_cid===null || isID(row.parent_cid)),'baseline-id');
+    old.set(row.cid,row);
+  }
+  for (const r of old.values()) if (r.parent_cid) check(old.get(r.parent_cid)?.parent_cid===null,'orphan');
+  return old;
+}
+// The optional overlap uses the same returned cursor with a smaller preceding page.
+// The primary chain still reads its regular pages on BOTH sides of the boundary.
+class Run {
+  constructor(id, baseline, size) {
+    this.id=id;this.old=baselineMap(id,baseline);this.size=size;
+    this.items=new Map();this.index=new Map();
+    this.jobs=new Set();this.traces=new Map();this.totals=[];this.pages=0;this.observed=0;
+    for (const r of this.old.values()) this.note(r);
+  }
+  note(r) {
+    const k=r.parent_cid;
+    if (!k) {
+      if (integer(r.reply_count)>0) this.jobs.add(r.cid);
+      return;
+    }
+    this.jobs.add(k);
+    if (!this.index.has(k)) this.index.set(k,new Set());
+    this.index.get(k).add(r.cid);
+  }
+  merge(p) {
+    const k=p.parent, key=(k||'top')+'/'+p.phase;
+    const t=this.traces.get(key) || {pages:0,seen:new Set(),more:1,next:0,duplicates:0,flat:0};
+    check(p.video_id===this.id && t.more===1 && (p.more===1||p.more===0),'journal');
+    if (k) check((this.items.get(k)||this.old.get(k))?.parent_cid===null,'orphan-thread');
+    const incoming=new Map();
+    let direct=0;
+    for (const r of p.rows) {
+      const c=r.cid, pid=r.parent_cid;
+      check(isID(c) && (pid===null || isID(pid)) && (!k || pid===k),'journal-id');
+      const existing=incoming.get(c)||this.items.get(c)||this.old.get(c);
+      check(!existing||existing.parent_cid===pid,'parent-conflict');
+      if (pid) check((incoming.get(pid)||this.items.get(pid)||this.old.get(pid))?.parent_cid===null,'orphan');
+      if (pid===k) direct++;
+      incoming.set(c,r);
+    }
+    check(direct===p.count,'row-count');
+    const before=t.seen.size;
+    for (const r of p.rows) {
+      this.observed++;
+      const c=r.cid;
+      if (r.parent_cid===k) {
+        if (t.seen.has(c)) t.duplicates++;
+        t.seen.add(c);
+      }
+      const old=this.items.get(c);
+      if (!old || !old.text && r.text) this.items.set(c,r);
+      this.note(r);
+    }
+    t.pages++; t.flat=t.seen.size===before ? t.flat+1 : 0;
+    t.next=p.next;t.more=p.more;t.total=p.total;
+    if (!k && p.total!==null && this.totals.at(-1)!==p.total) this.totals.push(p.total);
+    this.pages++;this.traces.set(key,t);
+  }
+  async chain(parent, pull) {
+    const primary=(parent||'top')+'/list';
+    const size=parent ? 50 : this.size;
+    let cursor=0, edge=null;
+    while (true) {
+      const p=await pull({parent,phase:'list',from:cursor,size});
+      if (cursor<499 && p.next>=499 && p.more) edge=cursor;
+      if (!p.more) break;
+      check(this.traces.get(primary).flat<4,'no-progress');
+      cursor=p.next;
+    }
+    const t=this.traces.get(primary);
+    if (edge!==null && (t.duplicates || t.total>t.seen.size)) {
+      const first=await pull({parent,phase:'overlap',from:edge,size:499-edge});
+      if (first.more && first.next===499) await pull({parent,phase:'overlap',from:first.next,size:50});
+    }
+  }
+  async recheckTop(pull) {
+    const main=this.traces.get('top/list');
+    if (!main.duplicates || main.next<=500 || main.total<=main.seen.size) return;
+    // A regular page can advance from below 500 to e.g. 540 while the ranked
+    // and chronological segments share IDs. Recheck only the unstable prefix.
+    for (const size of [50,20]) {
+      if (size===this.size) continue;
+      const phase='prefix-'+size;
+      let from=0;
+      while (from<=500) {
+        const p=await pull({parent:null,phase,from,size});
+        if (!p.more) break;
+        check(this.traces.get('top/'+phase).flat<4,'no-progress');
+        from=p.next;
+      }
+    }
+  }
+  summary(state, reason) {
+    const current=[...this.items.values()];
+    const fresh=current.filter(x=>!this.old.has(x.cid)), top=current.filter(x=>!x.parent_cid).length;
+    const total=this.totals.at(-1)??null, union=this.old.size+fresh.length;
+    const gaps=[],threads=[];
+    for (const k of this.jobs) {
+      const q=this.traces.get(k+'/list'), merged=this.index.get(k)?.size||0;
+      const delta=q?.total==null?null:q.total-merged;
+      if (delta) gaps.push(delta);
+      threads.push({parent_cid:k,reported:q?.total??null,pages:q?.pages||0,ended:q?.more===0,
+        primary_unique:q?.seen.size||0,duplicate_rows:q?.duplicates||0,merged,difference:delta});
+    }
+    return {video_id:this.id,state,reason,pages:this.pages,totals:this.totals,reported:total,
+      top_end:this.traces.get('top/list')?.more===0,threads:threads.length,ended:threads.filter(x=>x.ended).length,
+      top,replies:current.length-top,unique:current.length,duplicate_rows:this.observed-current.length,
+      baseline:this.old.size,new_top:fresh.filter(x=>!x.parent_cid).length,new_replies:fresh.filter(x=>x.parent_cid).length,
+      merged:union,current_difference:total===null?null:total-current.length,
+      merged_difference:total===null?null:total-union,threads_with_difference:gaps.length,
+      platform_complete:null,updated:now(),thread_rows:threads};
+  }
+}
+
+function exportRun(dir, run, state, reason) {
+  const {thread_rows,...status}=run.summary(state,reason);
+  const current=[...run.items.values()], added=current.filter(c=>!run.old.has(c.cid));
+  const merged=new Map(run.old);
+  for (const c of current) {
+    const old=merged.get(c.cid);
+    if (!old) merged.set(c.cid,c);
+    else merged.set(c.cid,{...old,...c,text:c.text||old.text||'',media:c.media||old.media||'',
+      likes:c.likes??old.likes??null,unix:c.unix??old.unix??null});
+  }
+  for (const [file,rows] of [['comments_top',current.filter(c=>!c.parent_cid)],
+      ['comments_replies',current.filter(c=>c.parent_cid)],['new_comments',added],['reply_audit',thread_rows]]) {
+    write(path.join(dir,file+'.json'),rows);
+  }
+  write(path.join(dir,'archive.json'),{video_id:run.id,comments:[...merged.values()]});
+  const markdown=['# '+run.id,'','本批次 '+status.unique+' 条记录，按评论 ID 去重。没有核实全量。',''];
+  const children=new Map();
+  for (const c of current) {
+    if (!children.has(c.parent_cid)) children.set(c.parent_cid,[]);
+    children.get(c.parent_cid).push(c);
+  }
+  const safe=t=>String(t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/[\r\n]+/g,' ').replace(/[\\!\[\]*_|\x60]/g,'\\$&');
+  const line=c=>c.cid+'　'+safe(c.text||(c.media?'［媒体］':'［未读到正文］'));
+  const roots=new Set([...(children.get(null)||[]).map(x=>x.cid),...[...children.keys()].filter(Boolean)]);
+  for (const cid of roots) {
+    markdown.push('- '+(run.items.has(cid)?line(run.items.get(cid)):cid+'（仅有历史父楼）'));
+    for (const sub of children.get(cid)||[]) markdown.push('  - '+line(sub));
+  }
+  fs.writeFileSync(path.join(dir,'评论全文.md'),markdown.join('\n')+'\n','utf8');
+  write(path.join(dir,'capture_summary.json'),status);
+  return status;
+}
+
+async function collect({id,dir,baseline=null,size=50,resume=false,local=false},request) {
+  check(isID(id) && integer(size)===size && size>=5 && size<=50,'invalid-options');
+  const run=new Run(id,baseline,size), log=path.join(dir,'pages'), manifest=path.join(dir,'run.json');
+  const options={version:1,video_id:id,baseline:digest(baseline),size,local};
+  if (resume) {
+    check(fs.existsSync(manifest) && digest(read(manifest))===digest(options),'different-run');
+  } else {
+    fs.mkdirSync(dir,{recursive:true});
+    check(fs.readdirSync(dir).length===0,'nonempty-directory');
+    fs.mkdirSync(log);write(manifest,options);
+  }
+  const previous=fs.readdirSync(log).filter(x=>/^\d+\.json$/.test(x)).sort();
+  const name=i=>String(i).padStart(6,'0')+'.json';
+  check(previous.every((s,i)=>s===name(i+1)),'journal-gap');
+  const progress=(state,reason=null)=>{
+    const {thread_rows,...status}=run.summary(state,reason);
+    write(path.join(dir,'progress.json'),status);
+  };
+  const pull=async req=>{
+    const seq=run.pages+1, location=path.join(log,name(seq));
+    let page;
+    if (seq<=previous.length) {
+      page=read(location);
+      check(page.seq===seq && Object.keys(req).every(k=>page[k]===req[k]) &&
+        (!page.more||integer(page.next)===page.next&&page.next>req.from&&page.next-req.from<=req.size),'journal-mismatch');
+    } else {
+      check(!fs.existsSync(path.join(dir,'STOP')),'user-stop');
+      const url=requestURL(id,req.parent,req.from,req.size);
+      page=decode(id,req,await request(url));
+      page.seq=seq;
+    }
+    run.merge(page);
+    if (seq>previous.length) {write(location,page);progress('running');}
+    return page;
+  };
+  try {
+    await run.chain(null,pull);
+    const parents=[...run.jobs].sort((a,b)=>{
+      const count=k=>integer((run.items.get(k)||run.old.get(k))?.reply_count)||run.index.get(k)?.size||0;
+      return count(b)-count(a);
+    });
+    for (const pid of parents) await run.chain(pid,pull);
+    await run.recheckTop(pull);
+    for (const pid of run.jobs) if (!run.traces.has(pid+'/list')) await run.chain(pid,pull);
+    check(run.pages>=previous.length,'unused-journal');
+    const result=exportRun(dir,run,'ended',null);
+    progress('ended');return result;
+  } catch(e) {
+    if (run.pages>=previous.length) {
+      exportRun(dir,run,'partial',e.reason||'transport-error');progress('partial',e.reason||'transport-error');
+    }
+    throw e;
+  }
+}
+
+async function main(args) {
+  const [id,folder,...flags]=args;
+  check(isID(id) && folder,'usage');
+  const opt={id,dir:path.resolve(folder)};
+  for (let i=0;i<flags.length;i++) {
+    switch(flags[i]) {
+      case '--baseline': opt.baseline=read(flags[++i]);break;
+      case '--page-size':opt.size=integer(flags[++i]);break;
+      case '--resume':opt.resume=true;break;
+      case '--local-profile':opt.local=true;break;
+      default:check(false,'unknown-option');
+    }
+  }
+  const target='https://www.douyin.com/video/'+id;
+  let ctx,page,last=0;
+  try {
+    const result=await collect(opt,async url=>{
+      if (!ctx) {
+        const profile=path.join(process.env.LOCALAPPDATA||require('node:os').homedir(),'DouyinCommentsLocal','ChromeProfile');
+        check(!opt.local||fs.existsSync(profile),'missing-profile');
+        const {chromium}=require('playwright');
+        ctx=await chromium.launchPersistentContext(opt.local?profile:'',{channel:'chrome',headless:true,
+          args:['--mute-audio'],acceptDownloads:false});
+        page=ctx.pages()[0]||await ctx.newPage();
+        const landing=await page.goto(target,{waitUntil:'domcontentloaded',timeout:60000});
+        check(landing?.ok(),'navigation');
+        await page.waitForTimeout(2400);
+      }
+      await page.waitForTimeout(Math.max(0,1050-(Date.now()-last)));last=Date.now();
+      check(page.url().split(/[?#]/)[0]===target,'wrong-page');
+      let timer;
+      try {
+        const reply=await Promise.race([page.evaluate(async({url,target})=>{
+          if (location.origin+location.pathname!==target || new URL(url).origin!==location.origin) return {status:0};
+          const r=await fetch(url,{mode:'same-origin',credentials:'same-origin',redirect:'error',cache:'no-store',
+            signal:AbortSignal.timeout(25000),referrer:target,headers:{Accept:'application/json, text/plain, */*'}});
+          return {status:r.status,body:r.ok?await r.text():''};
+        },{url,target}),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),28000)})]);
+        check(reply,'timeout');return reply;
+      } finally {clearTimeout(timer);}
+    });
+    console.log(JSON.stringify(result));
+  } finally {if(ctx)await ctx.close();}
+}
+module.exports={collect,decode,requestURL,baselineMap};
+if(require.main===module)main(process.argv.slice(2)).catch(e=>{
+  console.error(e.reason||'browser-or-file-error');process.exitCode=1;
+});
