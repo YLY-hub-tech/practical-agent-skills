@@ -309,3 +309,112 @@ test('a timed network interruption retries the same cursor once without duplicat
     assert.equal(n,reason==='fetch-failed'?2:1);
   }
 });
+
+const {guestListInPage,guestResult}=require('../scripts/douyin_comment_api.cjs');
+test('guest XHR starts relative to the one video and checks the returned route',async()=>{
+  const vm=require('node:vm'),url=requestURL(id,null,50,50);
+  const target='https://www.douyin.com/video/'+id;
+  const call=async(resultURL)=>{
+    class XHR {
+      open(method,relative){assert.equal(method,'GET');assert.equal(new URL(relative,target).href,url);}
+      send(){this.responseURL=resultURL;this.status=200;this.responseText='{}';this.onload();}
+    }
+    return vm.runInNewContext('('+guestListInPage.toString()+')({url,target})',
+      {url,target,URL,location:new URL(target),XMLHttpRequest:XHR});
+  };
+  assert.equal(guestResult(await call(url)).route,'main');
+  assert.equal(guestResult(await call(url.replace('www.','www-hj.'))).route,'alternate');
+  for (const bad of ['https://else.invalid/',url.replace(id,pid),url+'&cursor=10',url.replace('www.','www-hj.evil.'),url.replace('https:','http:')]) {
+    const r=await call(bad);
+    assert.throws(()=>guestResult(r),/wrong-response/);
+  }
+});
+test('only an empty guest alternate permits a reload of this same page; replay needs no network',async t=>{
+  const dir=folder(t),tick=clock(t),seen=[];
+  const o={...plan,dir,dual:true,local:true};
+  const s=await collect(o,async(url,view,action)=>{
+    seen.push([url,view,!!action?.reloadGuest]);
+    if(seen.length===2)return guestResult({status:200,route:'alternate',body:' '});
+    return {...response([row(view==='profile'?pid:sub)]),route:'main'};
+  },tick);
+  assert.deepEqual(seen.map(x=>x.slice(1)),[['profile',false],['guest',false],['guest',true],['profile',false],['guest',false]]);
+  assert.equal(seen[1][0],seen[2][0]);
+  assert.equal(s.pages,4);assert.equal(s.unique,2);assert.equal(s.new_top,1);
+  assert.equal(read(dir,'pages/000002').guest_reloaded,true);
+  assert.equal((await collect({...o,resume:true},()=>assert.fail(),()=>assert.fail())).unique,2);
+});
+test('no fallback for access errors, invalid JSON or mismatch, empty main, or repeated empty alternate',async t=>{
+  const tick=clock(t);
+  for(const [status,route,body,reason] of [[429,'alternate','','rate-limited'],[403,'alternate','','http-failure'],
+    [200,'main','','empty-body'],[200,'alternate','<html>','non-json'],[200,'alternate','{"status_code":8}','business-status'],
+    [200,'alternate','','guest-alternate-empty']]){
+    let n=0;const dir=folder(t);
+    await assert.rejects(collect({...plan,dir},async()=>{n++;return guestResult({status,route,body});},tick),new RegExp(reason));
+    assert.equal(n,reason==='guest-alternate-empty'?2:1);
+    assert.equal(read(dir,'progress').state,'partial');assert.equal(read(dir,'progress').pages,0);
+  }
+});
+test('redirect has a final status, but denial and rate-limit are sticky',()=>{
+  const {responseStatus}=require('../scripts/douyin_comment_api.cjs');
+  assert.equal([302,200].reduce(responseStatus,null),200);
+  assert.equal([302,403,200].reduce(responseStatus,null),403);
+  assert.equal([200,429,200].reduce(responseStatus,null),429);
+});
+test('verification in a same-URL dialog stops guest recovery',async()=>{
+  const {verificationVisible,checkPage}=require('../scripts/douyin_comment_api.cjs');
+  const vm=require('node:vm'),target='https://www.douyin.com/video/'+id;
+  const frame={tagName:'IFRAME',getClientRects:()=>[{}]};
+  const run=(fn,nodes)=>vm.runInNewContext('('+fn.toString()+')()',
+    {document:{querySelectorAll:()=>nodes},getComputedStyle:()=>({opacity:'1'})});
+  const page={url:()=>target,evaluate:fn=>run(fn,[frame])};
+  await assert.rejects(checkPage(page,target),/verification-required/);
+  await assert.rejects(checkPage({...page,url:()=>target+'1'},target),/wrong-page/);
+  assert.equal(run(verificationVisible,[]),false);
+});
+test('a guest navigation permits one guarded retry but never a different video or challenge',async t=>{
+  const tick=clock(t),dir=folder(t);let calls=0;
+  await assert.rejects(collect({...plan,dir},async(url,view,opt)=>{
+    calls++;
+    if(calls===1) throw Object.assign(Error(),{reason:'page-navigated'});
+    assert.equal(opt.settleGuest,true);assert.equal(opt.reloadGuest,false);
+    throw Object.assign(Error('verification-required'),{reason:'verification-required'});
+  },tick),/verification-required/);
+  assert.equal(calls,2);assert.equal(read(dir,'progress').pages,0);
+});
+test('a confirmed guest navigation supersedes partial headers or abort, never HTTP denial',()=>{
+  const {transferFailure}=require('../scripts/douyin_comment_api.cjs');
+  const msg='page.evaluate: Execution context was destroyed, most likely because of a navigation';
+  for(const status of [null,200])assert.equal(transferFailure(status,'net::ERR_ABORTED',msg,true),'page-navigated');
+  assert.equal(transferFailure(200,null,'read failed',true),'incomplete-response');
+  assert.equal(transferFailure(200,null,msg,false),'incomplete-response');
+  assert.equal(transferFailure(403,null,msg,true),'http-403');
+  assert.equal(transferFailure(429,null,msg,true),'rate-limited');
+});
+test('XHR only retries a confirmed transient reset without HTTP response, including ordinary dual mode',async t=>{
+  const raw={problem:'guest-network',status:0};
+  const reset='net::ERR_CONNECTION_RESET';
+  assert.throws(()=>guestResult(raw,200,reset),/guest-network/);
+  assert.throws(()=>guestResult(raw,403,reset),/http-failure/);
+  assert.throws(()=>guestResult(raw,429,reset),/rate-limited/);
+  assert.throws(()=>guestResult(raw,null,'net::ERR_ABORTED'),/guest-network/);
+  const tick=clock(t),dir=folder(t);let badURL,repeat=0;
+  await assert.rejects(collect({dir,id,local:true,dual:true},async(url,view)=>{
+    if(view==='profile')return response([row(pid)]);
+    if(!badURL){badURL=url;return guestResult(raw,null,reset);}
+    assert.equal(url,badURL);repeat++;
+    return guestResult(raw,429,reset);
+  },tick),/rate-limited/);
+  assert.equal(repeat,1);
+});
+test('journal replacement tolerates brief Windows locks without repeating a request or deleting files',()=>{
+  const {replaceJournal}=require('../scripts/douyin_comment_api.cjs');
+  let calls=0;
+  const locked=()=>{throw Object.assign(Error(),{code:'EPERM'});};
+  replaceJournal('next','current',(tmp,dst)=>{
+    assert.equal(tmp,'next');assert.equal(dst,'current');
+    if(!calls++)locked();
+  },'win32');
+  assert.equal(calls,2);
+  assert.throws(()=>replaceJournal('a','b',locked,'linux'),/journal-replace-failed/);
+  assert.throws(()=>replaceJournal('a','b',()=>{throw Error();},'win32'),/journal-replace-failed/);
+});
